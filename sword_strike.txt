@@ -1,0 +1,980 @@
+--@name SwordStrike
+--@author Player
+--@shared
+
+-- =============================================================================
+--  SwordStrike — гигантский голографический меч, падающий с неба по NUMPAD 1
+-- =============================================================================
+--  Схема работы:
+--   1. Клиент владельца: нажатие NUMPAD 1 -> маленькое net-сообщение на сервер.
+--   2. Сервер: проверки (владелец, кулдаун, точка под прицелом), создаёт
+--      голограмму меча, ведёт её с ускорением к точке, включает след и звук
+--      полёта, а в момент удара играет звуки, создаёт эффекты из голограмм
+--      (вспышка, кольца, пыль, осколки, искры) и наносит урон.
+--  Меч, след, звуки и все эффекты создаются на сервере, поэтому их видят и
+--  слышат все игроки — даже те, у кого клиентская часть Starfall выключена
+--  (sf_enabled_cl 0). На клиенте остаются только чтение клавиши и тряска
+--  экрана (ей нужны запущенная клиентская часть и подключённый HUD).
+--  Если клиентская часть владельца не запущена, сервер сам пишет ему в чат,
+--  что делать (sf_enabled_cl 1): без неё клавишу прочитать некому.
+--  Используются только голограммы, спрайтовые материалы и звуки.
+--  Партикли и render-хуки не используются. По радиусу удара сущности
+--  перебираются сами (find.inSphere): транспорт получает урон сам, а люди
+--  внутри транспорта урон не получают.
+--  Модели намеренно не прекэшируются директивой precachemodel: если модель
+--  меча отсутствует на сервере, чип не скомпилируется. Вместо этого модель
+--  проверяется во время работы (game.modelExists); если её нет, используется
+--  светящийся клинок-заглушка из стандартного бокса Starfall, а владельцу
+--  пишется причина в чат.
+--  О запуске и о каждом отказе чип пишет владельцу в чат (print); подробные
+--  сообщения о каждом шаге включает DEBUG.
+--  Внимание: препроцессор Starfall ищет имя директивы с префиксом из двух дефисов
+--  и собаки в любом месте текста, даже внутри комментария. Не пишите его в комментариях.
+
+-- =============================================================================
+--  НАСТРОЙКИ
+-- =============================================================================
+
+local DEBUG               = true           -- писать владельцу в чат о каждом шаге (после настройки — false)
+
+-- --- Меч ---------------------------------------------------------------------
+local SWORD_MODEL         = "models/weapons/w_damascus_sword.mdl" -- модель меча
+local SWORD_MATERIAL      = ""             -- материал меча ("" — стандартный материал голограммы)
+local SWORD_SCALE         = 20             -- масштаб меча по всем осям
+local SWORD_FINAL_ANGLE   = Angle(0, 90, 180) -- угол, под которым меч втыкается
+local SWORD_BLADE_AXIS    = Vector(0, 0, 1)   -- локальная ось модели "рукоять -> остриё"
+local SWORD_BURY          = 0.5            -- доля меча, уходящая под землю (0.5 — половина)
+local SWORD_DEFAULT_HALF  = 15             -- половина размера модели в её единицах, если границы модели неизвестны
+
+-- --- Клинок-заглушка (если модель меча не найдена на сервере) -----------------
+local BLADE_MODEL         = "models/starfall/holograms/box.mdl"
+local BLADE_SIZE          = Vector(70, 14, 900) -- размеры клинка в единицах мира: ширина, толщина, длина
+local BLADE_COLOR         = Color(190, 230, 255)
+
+-- --- Полёт -------------------------------------------------------------------
+local SPAWN_HEIGHT_MIN    = 3000           -- высота старта над точкой удара
+local SPAWN_HEIGHT_MAX    = 5000
+local SPAWN_OFFSET_MIN    = 1200           -- горизонтальное смещение старта (диагональ)
+local SPAWN_OFFSET_MAX    = 2200
+local FALL_ACCEL          = 2600           -- ускорение падения, ед/с^2
+local FALL_ALIGN_TIME     = 0.35           -- за сколько секунд до удара меч доворачивается
+local FALL_UPDATE         = 0.03           -- шаг серверного таймера полёта, с
+
+-- --- След (серверный setTrails, виден всем) ----------------------------------
+-- Материал указывается без расширения и без префикса materials/: Starfall создаёт
+-- спрайтовый след (util.SpriteTrail) и сам дописывает ".vmt". В сетевой игре
+-- материал должен быть в списке trail_materials игры: trails/physbeam, trails/plasma,
+-- trails/laser, trails/electric, trails/smoke, trails/tube.
+local TRAIL_MATERIAL      = "trails/physbeam"
+local TRAIL_START_SIZE    = 128            -- ширина у меча (максимум 128)
+local TRAIL_END_SIZE      = 0              -- ширина на конце хвоста (острый треугольник)
+local TRAIL_LENGTH        = 0.6            -- длина следа, с
+local TRAIL_COLOR         = Color(170, 225, 255)
+
+-- --- После удара -------------------------------------------------------------
+local SWORD_STAY_TIME     = 15             -- сколько секунд меч стоит
+local SINK_TIME           = 8              -- длительность погружения и растворения, с
+local SINK_DEPTH          = 4000           -- на сколько единиц меч уходит вниз
+local SINK_UPDATE         = 0.05           -- шаг таймера погружения, с
+
+-- --- Урон (наносится в момент удара всем, кто в радиусе) ---------------------
+local DAMAGE_AMOUNT       = 500            -- урон (транспорт теряет HP вместо людей внутри)
+local DAMAGE_RADIUS       = 800            -- радиус поражения
+
+-- --- Защита от спама ---------------------------------------------------------
+local COOLDOWN            = 3              -- минимальный интервал между ударами, с
+local MAX_STRIKE_DISTANCE = 20000          -- максимальная дистанция от игрока до точки
+
+-- --- Клавиша удара -----------------------------------------------------------
+-- NUMPAD 1. При выключенном NumLock эта клавиша приходит как END, поэтому она тоже принята.
+local STRIKE_KEYS         = { KEY.PAD_1, KEY.END }
+local KEY_POLL            = 0.05           -- шаг опроса клавиши, с (запасной способ, если хук не сработал)
+
+-- --- Звуки (берётся первый существующий файл из списка) ----------------------
+local FALL_SOUNDS = {
+	"weapons/gauss/chargeloop.wav",
+	"weapons/physcannon/energy_sing_loop.wav",
+	"ambient/machines/machine3.wav",
+}
+local FALL_SOUND_LEVEL    = 140            -- уровень громкости (дБ)
+local FALL_SOUND_VOLUME   = 1              -- громкость 0..1
+local FALL_PITCH_START    = 70             -- высота тона в начале полёта (0..255)
+local FALL_PITCH_END      = 150            -- высота тона перед ударом
+
+local IMPACT_SOUNDS = {
+	-- { список файлов, уровень, высота тона %, громкость }
+	{ { "ambient/levels/labs/electric_explosion5.wav", "weapons/physcannon/energy_sing_explosion2.wav", "ambient/explosions/explode_3.wav" }, 150, 80, 1 },
+	{ { "weapons/crowbar/impact1.wav", "physics/metal/metal_barrel_impact_hard1.wav" }, 140, 55, 1 },
+	{ { "physics/concrete/concrete_impact_bullet1.wav", "physics/concrete/concrete_impact_hard1.wav" }, 130, 70, 1 },
+}
+
+-- --- Эффекты удара (создаются на сервере, видны всем) ------------------------
+local SPRITE_MODEL        = "models/starfall/holograms/box.mdl"        -- плоский бокс = пластина
+local RING_MODEL          = "models/starfall/holograms/hollowcylinder.mdl"
+local SHARD_MODEL         = "models/starfall/holograms/wedge.mdl"
+local DUST_MODEL          = "models/starfall/holograms/sphere.mdl"      -- шар = клуб дыма, виден с любой стороны
+local SPRITE_THICKNESS    = 0.5            -- толщина пластины, ед.
+local SPARK_THICKNESS     = 0.4            -- толщина искры относительно её ширины
+-- Материалы подобраны так, чтобы они рисовались на моделях: egon_middlebeam — аддитивный
+-- UnlitGeneric (луч энергии), particle_smokegrenade — полупрозрачный UnlitGeneric (дым).
+-- Материалы на шейдере Sprite (sprites/light_glow02 и т.п.) на голограммах рисуются непрозрачно.
+local GLOW_MATERIAL       = "materials/egon_middlebeam.vmt"
+local DUST_MATERIAL       = "particle/particle_smokegrenade"
+local RING_MATERIAL       = "materials/egon_middlebeam.vmt"
+local FX_UPDATE           = 0.03           -- шаг серверного таймера эффектов, с
+
+-- Вспышка
+local FLASH_SIZE          = 1400           -- длина лучей вспышки
+local FLASH_BAR_WIDTH     = 0.22           -- толщина луча относительно его длины
+local FLASH_HEIGHT        = 80
+local FLASH_TIME          = 0.45
+local FLASH_COLOR         = Color(255, 236, 190)
+
+-- Ударные кольца
+local RING_COUNT          = 3
+local RING_START_RADIUS   = 120
+local RING_END_RADIUS     = 1300
+local RING_HEIGHT         = 70
+local RING_TIME           = 1.3
+local RING_DELAY          = 0.16
+local RING_COLOR          = Color(150, 215, 255)
+
+-- Пыль
+local DUST_COUNT          = 8
+local DUST_SIZE_MIN       = 180
+local DUST_SIZE_MAX       = 380
+local DUST_SPEED_MIN      = 120
+local DUST_SPEED_MAX      = 420
+local DUST_RISE_MIN       = 40
+local DUST_RISE_MAX       = 260
+local DUST_SPREAD         = 160
+local DUST_GROW           = 1.2            -- во сколько раз пыль вырастает к концу
+local DUST_TIME_MIN       = 1.4
+local DUST_TIME_MAX       = 2.6
+local DUST_ALPHA          = 255            -- материал дыма сам ослабляет прозрачность (srgb?$alpha .27)
+local DUST_COLOR          = Color(150, 140, 128)
+
+-- Осколки
+local SHARD_COUNT         = 10
+local SHARD_SIZE_MIN      = 30
+local SHARD_SIZE_MAX      = 90
+local SHARD_SPEED_MIN     = 500
+local SHARD_SPEED_MAX     = 1500
+local SHARD_GRAVITY       = 1800
+local SHARD_SPIN          = 500            -- скорость вращения, град/с
+local SHARD_TIME_MIN      = 1.5
+local SHARD_TIME_MAX      = 2.8
+local SHARD_COLOR         = Color(95, 90, 86)
+
+-- Искры
+local SPARK_COUNT         = 12
+local SPARK_SIZE_MIN      = 22
+local SPARK_SIZE_MAX      = 46
+local SPARK_SPEED_MIN     = 900
+local SPARK_SPEED_MAX     = 2600
+local SPARK_GRAVITY       = 1400
+local SPARK_TIME_MIN      = 0.45
+local SPARK_TIME_MAX      = 1.0
+local SPARK_STREAK        = 2.5            -- во сколько раз искра вытягивается вдоль скорости
+local SPARK_COLOR         = Color(255, 210, 120)
+
+-- Тряска экрана (клиентская часть: только у игроков с подключённым HUD)
+local SHAKE_AMPLITUDE     = 18
+local SHAKE_FREQUENCY     = 28
+local SHAKE_TIME          = 0.9
+local SHAKE_DISTANCE      = 3500           -- на каком расстоянии тряска затухает
+
+-- --- Подсказка о незапущенной клиентской части --------------------------------
+local CLIENT_HINT_DELAY   = 10             -- через сколько секунд после запуска напомнить про sf_enabled_cl
+
+-- =============================================================================
+--  ОБЩИЕ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+-- =============================================================================
+
+local PI = 3.14159265358979323846
+
+-- В векторе нет NaN/Inf и он не улетел далеко за пределы мира
+local function isFinite(v)
+	for i = 1, 3 do
+		local x = v[i]
+		if x ~= x or x > 1e9 or x < -1e9 then return false end
+	end
+	return true
+end
+
+-- Плавная кривая 0..1
+local function smooth(k)
+	k = math.clamp(k, 0, 1)
+	return k * k * (3 - 2 * k)
+end
+
+-- Кратчайшая разница между двумя углами в градусах
+local function angleDiff(a, b)
+	return ((b - a + 180) % 360) - 180
+end
+
+-- Интерполяция углов по кратчайшей дуге
+local function lerpAngle(a, b, t)
+	return Angle(
+		a[1] + angleDiff(a[1], b[1]) * t,
+		a[2] + angleDiff(a[2], b[2]) * t,
+		a[3] + angleDiff(a[3], b[3]) * t
+	)
+end
+
+-- Угол, при котором локальная ось X совпадает с x, а локальная Z — с z (ось Y досчитывается)
+local function basisAngle(x, z)
+	local y = z:cross(x)
+	local m = Matrix()
+	m:setUnpacked(
+		x[1], y[1], z[1], 0,
+		x[2], y[2], z[2], 0,
+		x[3], y[3], z[3], 0,
+		0, 0, 0, 1
+	)
+	return m:getAngles()
+end
+
+-- Угол, при котором локальная ось Z смотрит вдоль нормали n
+local function angleFromNormal(n)
+	local nz = n[3]
+	local ang
+	if nz >= 0 then
+		local yaw = 0
+		if nz < 0.9999 then yaw = math.deg(math.atan2(n[2], n[1])) end
+		ang = Angle(math.deg(math.acos(math.min(nz, 1))), yaw, 0)
+	else
+		local yaw = 0
+		if nz > -0.9999 then yaw = math.deg(math.atan2(-n[2], -n[1])) end
+		ang = Angle(math.deg(math.acos(math.min(-nz, 1))), yaw, 180)
+	end
+	-- Самопроверка: если ось Z не совпала с нормалью, считаем угол через матрицу
+	if ang:getUp():dot(n) < 0.99 then
+		local fwd = n:cross(Vector(0, 0, 1))
+		if fwd:getLength() < 0.001 then fwd = Vector(1, 0, 0) end
+		ang = basisAngle(fwd:getNormalized(), n)
+	end
+	return ang
+end
+
+-- Два единичных вектора, перпендикулярных нормали (касательные к поверхности)
+local function tangentBasis(n)
+	local t = n:cross(Vector(0, 0, 1))
+	if t:getLength() < 0.001 then t = Vector(1, 0, 0) end
+	t = t:getNormalized()
+	return t, n:cross(t)
+end
+
+-- Случайное направление в полупространстве, заданном нормалью
+local function randomDir(n)
+	local t, b = tangentBasis(n)
+	local a = math.rand(0, 2 * PI)
+	local z = math.rand(0.15, 1)
+	local r = math.sqrt(1 - z * z)
+	return t * (math.cos(a) * r) + b * (math.sin(a) * r) + n * z
+end
+
+-- Первый существующий звук из списка (если ни один не найден — первый в списке)
+local function pickSound(list)
+	for i = 1, #list do
+		if sound.exists(list[i]) then return list[i] end
+	end
+	return list[1]
+end
+
+-- =============================================================================
+--  СЕРВЕР: проверка запроса, полёт меча, след, звуки, эффекты удара, урон
+-- =============================================================================
+
+if SERVER then
+
+	local active = {}        -- id -> { id, holo, snd, timers = { полёт, стоянка, погружение } }
+	local nextId = 0
+	local lastStrike = -1e9  -- время последнего удара (для кулдауна)
+	local fallbackWarned = false -- сообщение о клинке-заглушке показывается один раз
+	local clientReady = false    -- клиентская часть владельца запущена (сообщила об этом)
+	local FX_TIMER = "sword_strike_fx"
+	local fxList = {}         -- активные эффекты всех ударов
+
+	-- Причины отказа (печатаются владельцу с сервера, поэтому видны и без клиентской части)
+	-- 1 — нет модели меча и заглушки, 2 — лимит голограмм, 3 — ошибка создания,
+	-- 4 — кулдаун, 5 — слишком далеко, 6 — неверные данные, 7 — прицел не на поверхности
+	local FAIL_MESSAGES = {
+		[1] = "модель " .. SWORD_MODEL .. " не найдена на сервере",
+		[2] = "лимит голограмм исчерпан, попробуйте позже",
+		[3] = "не удалось создать меч",
+		[4] = "слишком частые запросы, подождите",
+		[5] = "точка слишком далеко",
+		[6] = "неверные данные запроса",
+		[7] = "прицел не наведён на поверхность",
+	}
+
+	local function reject(code)
+		pcall(print, "SwordStrike: " .. (FAIL_MESSAGES[code] or "неизвестная ошибка"))
+	end
+
+	-- =====================================================================
+	--  Эффекты удара: голограммы, которые создаёт и двигает сервер
+	-- =====================================================================
+
+	-- Создание голограммы с материалом, цветом и режимом рендера
+	local function makeHolo(pos, ang, model, scale, material, rendermode, color)
+		local ok, holo = pcall(hologram.create, pos, ang, model, scale)
+		if not ok or not holo then return nil end
+		if material then pcall(function() holo:setMaterial(material) end) end
+		if color then pcall(function() holo:setColor(color) end) end
+		if rendermode then pcall(function() holo:setRenderMode(rendermode) end) end
+		return holo
+	end
+
+	local function addFx(holo, t0, life, update)
+		fxList[#fxList + 1] = { holo = holo, t0 = t0, life = life, update = update, last = t0 }
+	end
+
+	-- Обновление всех эффектов: один таймер на все удары, работает только пока есть эффекты
+	local function updateFx()
+		local now = timer.curtime()
+		local i = 1
+		while i <= #fxList do
+			local fx = fxList[i]
+			local age = now - fx.t0
+			local ok = true
+			if age >= fx.life or not isValid(fx.holo) then
+				ok = false
+			elseif age >= 0 then
+				local dt = math.min(now - fx.last, 0.1)
+				fx.last = now
+				ok = pcall(fx.update, fx, age / fx.life, dt)
+			end
+			if ok then
+				i = i + 1
+			else
+				pcall(function() fx.holo:remove() end)
+				table.remove(fxList, i)
+			end
+		end
+		if #fxList == 0 then timer.remove(FX_TIMER) end
+	end
+
+	-- Угол, при котором локальная ось X смотрит вдоль dir (брусок симметричен в сечении)
+	local function barAngle(dir)
+		local x = dir:getNormalized()
+		local z = x:cross(Vector(0, 0, 1))
+		if z:getLength() < 0.001 then z = x:cross(Vector(1, 0, 0)) end
+		return basisAngle(x, z:getNormalized())
+	end
+
+	-- Вспышка: три светящиеся пластины, пересекающиеся в точке удара.
+	-- Две стоят на поверхности крест-накрест, третья лежит на ней — вспышка видна с любой стороны.
+	local function fxFlash(pos, normal, now)
+		local p = pos + normal * FLASH_HEIGHT
+		local t, b = tangentBasis(normal)
+		-- Третья пластина стоит в плоскости (b, n); её длинная ось — та, что горизонтальнее
+		local x3 = b
+		if math.abs(b[3]) > math.abs(normal[3]) then x3 = normal end
+		local planes = { { t, normal }, { t, b }, { x3, t } }
+		local s0 = FLASH_SIZE * 0.3
+		for i = 1, 3 do
+			local col = Color(FLASH_COLOR[1], FLASH_COLOR[2], FLASH_COLOR[3], 255)
+			local holo = makeHolo(p, basisAngle(planes[i][1], planes[i][2]), SPRITE_MODEL,
+				Vector(s0, s0 * FLASH_BAR_WIDTH, SPRITE_THICKNESS),
+				GLOW_MATERIAL, RENDERMODE.TRANSADD, col)
+			if holo then
+				addFx(holo, now, FLASH_TIME, function(fx, k)
+					local len = FLASH_SIZE * (0.3 + 0.7 * (1 - (1 - k) * (1 - k)))
+					fx.holo:setScale(Vector(len, len * FLASH_BAR_WIDTH, SPRITE_THICKNESS))
+					col[4] = 255 * (1 - k) * (1 - k)
+					fx.holo:setColor(col)
+					fx.holo:setRenderMode(RENDERMODE.TRANSADD)
+				end)
+			end
+		end
+	end
+
+	-- Ударные кольца: тонкие светящиеся обручи, расходящиеся по поверхности
+	local function fxRings(pos, normal, surfAng, now, q)
+		local n = math.max(1, math.floor(RING_COUNT * q + 0.5))
+		for i = 1, n do
+			local rEnd = RING_END_RADIUS * (1 + (i - 1) * 0.2)
+			local life = RING_TIME * (1 + (i - 1) * 0.12)
+			local p = pos + normal * (RING_HEIGHT * 0.5 + 3)
+			local col = Color(RING_COLOR[1], RING_COLOR[2], RING_COLOR[3], 0) -- до старта кольцо прозрачно
+			local holo = makeHolo(p, surfAng, RING_MODEL,
+				Vector(RING_START_RADIUS * 2, RING_START_RADIUS * 2, RING_HEIGHT),
+				RING_MATERIAL, RENDERMODE.TRANSADD, col)
+			if holo then
+				addFx(holo, now + (i - 1) * RING_DELAY, life, function(fx, k)
+					local r = RING_START_RADIUS + (rEnd - RING_START_RADIUS) * (1 - (1 - k) * (1 - k))
+					fx.holo:setScale(Vector(r * 2, r * 2, RING_HEIGHT * (1 - 0.5 * k)))
+					col[4] = 255 * (1 - k)
+					fx.holo:setColor(col)
+					fx.holo:setRenderMode(RENDERMODE.TRANSADD)
+				end)
+			end
+		end
+	end
+
+	-- Пыль: клубы дыма, разлетающиеся в стороны и вверх
+	local function fxDust(pos, normal, now, q)
+		local n = math.max(1, math.floor(DUST_COUNT * q + 0.5))
+		local t, b = tangentBasis(normal)
+		for i = 1, n do
+			local a = math.rand(0, 2 * PI)
+			local dir = t * math.cos(a) + b * math.sin(a)
+			local size = math.rand(DUST_SIZE_MIN, DUST_SIZE_MAX)
+			local start = pos + dir * math.rand(0, DUST_SPREAD) + normal * (size * 0.35)
+			local vel = dir * math.rand(DUST_SPEED_MIN, DUST_SPEED_MAX)
+				+ normal * math.rand(DUST_RISE_MIN, DUST_RISE_MAX)
+			local life = math.rand(DUST_TIME_MIN, DUST_TIME_MAX)
+			local col = Color(DUST_COLOR[1], DUST_COLOR[2], DUST_COLOR[3], 0)
+			local holo = makeHolo(start, Angle(), DUST_MODEL, Vector(size, size, size),
+				DUST_MATERIAL, RENDERMODE.TRANSALPHA, col)
+			if holo then
+				addFx(holo, now, life, function(fx, k)
+					local p = start + vel * ((1 - (1 - k) * (1 - k)) * life * 0.5)
+					local s = size * (1 + DUST_GROW * k)
+					fx.holo:setPos(p)
+					fx.holo:setScale(Vector(s, s, s))
+					col[4] = DUST_ALPHA * math.min(k * 10, 1) * (1 - k)
+					fx.holo:setColor(col)
+					fx.holo:setRenderMode(RENDERMODE.TRANSALPHA)
+				end)
+			end
+		end
+	end
+
+	-- Осколки: вращающиеся клинья, разлетающиеся с гравитацией
+	local function fxShards(pos, normal, now, q)
+		local n = math.max(1, math.floor(SHARD_COUNT * q + 0.5))
+		for i = 1, n do
+			local size = math.rand(SHARD_SIZE_MIN, SHARD_SIZE_MAX)
+			local vel = randomDir(normal) * math.rand(SHARD_SPEED_MIN, SHARD_SPEED_MAX)
+			local life = math.rand(SHARD_TIME_MIN, SHARD_TIME_MAX)
+			local ang = Angle(math.rand(0, 360), math.rand(0, 360), math.rand(0, 360))
+			local spin = Vector(math.rand(-1, 1), math.rand(-1, 1), math.rand(-1, 1)) * SHARD_SPIN
+			local scale = Vector(size * math.rand(0.7, 1.5), size * math.rand(0.5, 1.1), size * math.rand(0.2, 0.5))
+			local col = Color(SHARD_COLOR[1], SHARD_COLOR[2], SHARD_COLOR[3], 255)
+			local p = pos + normal * (size * 0.3)
+			local landed = false
+			local holo = makeHolo(p, ang, SHARD_MODEL, scale, nil, nil, col)
+			if holo then
+				addFx(holo, now, life, function(fx, k, dt)
+					if not landed then
+						vel[3] = vel[3] - SHARD_GRAVITY * dt
+						p = p + vel * dt
+						local h = (p - pos):dot(normal)
+						if h < 0 then
+							p = p - normal * h
+							landed = true
+						end
+						ang[1] = ang[1] + spin[1] * dt
+						ang[2] = ang[2] + spin[2] * dt
+						ang[3] = ang[3] + spin[3] * dt
+						fx.holo:setPos(p)
+						fx.holo:setAngles(ang)
+					end
+					if k > 0.65 then
+						local f = 1 - (k - 0.65) / 0.35
+						col[4] = 255 * f
+						fx.holo:setColor(col)
+						fx.holo:setScale(scale * f)
+					end
+				end)
+			end
+		end
+	end
+
+	-- Искры: маленькие яркие бруски, вытянутые вдоль скорости, быстро гаснут
+	local function fxSparks(pos, normal, now, q)
+		local n = math.max(1, math.floor(SPARK_COUNT * q + 0.5))
+		for i = 1, n do
+			local size = math.rand(SPARK_SIZE_MIN, SPARK_SIZE_MAX)
+			local vel = randomDir(normal) * math.rand(SPARK_SPEED_MIN, SPARK_SPEED_MAX)
+			local life = math.rand(SPARK_TIME_MIN, SPARK_TIME_MAX)
+			local col = Color(SPARK_COLOR[1], SPARK_COLOR[2], SPARK_COLOR[3], 255)
+			local p = pos + normal * 12
+			local holo = makeHolo(p, barAngle(vel), SPRITE_MODEL,
+				Vector(size, size, size * SPARK_THICKNESS),
+				GLOW_MATERIAL, RENDERMODE.TRANSADD, col)
+			if holo then
+				addFx(holo, now, life, function(fx, k, dt)
+					vel[3] = vel[3] - SPARK_GRAVITY * dt
+					p = p + vel * dt
+					local h = (p - pos):dot(normal)
+					if h < 0 then p = p - normal * h end
+					local w = size * (1 - 0.5 * k)
+					local len = w * (1 + SPARK_STREAK * math.min(vel:getLength() / SPARK_SPEED_MAX, 1))
+					fx.holo:setPos(p)
+					fx.holo:setAngles(barAngle(vel))
+					fx.holo:setScale(Vector(len, w, w * SPARK_THICKNESS))
+					col[4] = 255 * (1 - k)
+					fx.holo:setColor(col)
+					fx.holo:setRenderMode(RENDERMODE.TRANSADD)
+				end)
+			end
+		end
+	end
+
+	-- Удар: создаём все эффекты и запускаем таймер их обновления
+	local function impact(pos, normal)
+		local need = 3 + RING_COUNT + DUST_COUNT + SHARD_COUNT + SPARK_COUNT
+		local left = hologram.hologramsLeft()
+		if left < 4 then return end
+		local q = math.min(1, left / need) -- если голограмм мало, уменьшаем количество эффектов
+		local now = timer.curtime()
+		fxFlash(pos, normal, now)
+		fxRings(pos, normal, angleFromNormal(normal), now, q)
+		fxDust(pos, normal, now, q)
+		fxShards(pos, normal, now, q)
+		fxSparks(pos, normal, now, q)
+		if not timer.exists(FX_TIMER) then
+			timer.create(FX_TIMER, FX_UPDATE, 0, updateFx)
+		end
+	end
+
+	-- Урон: все сущности в радиусе обрабатываются по отдельности.
+	-- Если внутри транспорта сидит человек, урон получает сам транспорт, а не человек.
+	local function damageOne(ent, pos)
+		local ok, res = pcall(function()
+			-- обычный урон через DamageInfo (атакующий — владелец чипа)
+			local okA = pcall(function() ent:applyDamage(DAMAGE_AMOUNT, nil, nil, nil, pos) end)
+			if okA then return true end
+			-- запасной путь для транспорта: отнимаем HP напрямую
+			if ent:isVehicle() then
+				local okH, hp = pcall(function() return ent:getHealth() end)
+				if okH and hp then
+					local okS = pcall(function() ent:setHealth(math.max(0, hp - DAMAGE_AMOUNT)) end)
+					if okS then return true end
+				end
+			end
+			return false
+		end)
+		if not ok then return false end
+		return res and true or false
+	end
+
+	local function applyDamage(pos)
+		if DAMAGE_AMOUNT <= 0 or DAMAGE_RADIUS <= 0 then return end
+		local ok, ents = pcall(find.inSphere, pos, DAMAGE_RADIUS)
+		if not ok then
+			if DEBUG then
+				pcall(print, "SwordStrike: не удалось найти сущности в радиусе: " .. tostring(ents))
+			end
+			return
+		end
+		for _, ent in ipairs(ents) do
+			pcall(function()
+				if not ent:isValid() then return end
+				if ent:isVehicle() then
+					-- транспорт получает урон, люди внутри не пострадают
+					if not damageOne(ent, pos) and DEBUG then
+						pcall(print, "SwordStrike: транспорт не получил урон (нет прав?)")
+					end
+				elseif ent:isPlayer() then
+					-- человек внутри машины не получает урон сквозь транспорт;
+					-- тот урон, что ему нужен, получает его машина
+					local okIn, inVeh = pcall(function() return ent:inVehicle() end)
+					if okIn and inVeh then return end
+					if not damageOne(ent, pos) and DEBUG then
+						pcall(print, "SwordStrike: игрок не получил урон (нет прав?)")
+					end
+				elseif ent:isNPC() then
+					if not damageOne(ent, pos) and DEBUG then
+						pcall(print, "SwordStrike: NPC не получил урон (нет прав?)")
+					end
+				end
+			end)
+		end
+	end
+
+	-- Тряска экрана: сообщаем клиентам точку удара, они трясут экран по расстоянию
+	local function shakeClients(pos)
+		pcall(function()
+			net.start("sword_strike_shake")
+			net.writeVector(pos)
+			net.send()
+		end)
+	end
+
+	-- =====================================================================
+	--  Меч
+	-- =====================================================================
+
+	local function stopFallSound(st)
+		if st.snd then
+			pcall(function() st.snd:stop(0.15) end)
+			pcall(function() st.snd:destroy() end)
+			st.snd = nil
+		end
+	end
+
+	local function removeSword(st)
+		stopFallSound(st)
+		if isValid(st.holo) then pcall(function() st.holo:remove() end) end
+		st.holo = nil
+	end
+
+	-- Угол меча в полёте: клинок смотрит вдоль траектории
+	local function flightAngle(from, to)
+		local dir = (to - from):getNormalized()
+		local finalM = Matrix(SWORD_FINAL_ANGLE)
+		local blade = (finalM * SWORD_BLADE_AXIS):getNormalized()
+		local axis = blade:cross(dir)
+		local len = axis:getLength()
+		if len < 0.0001 then return SWORD_FINAL_ANGLE end
+		axis = axis / len
+		local ang = math.atan2(len, blade:dot(dir))
+		local function rotated(a)
+			local r = Matrix()
+			r:setAxisAngle(axis, a)
+			return r * finalM
+		end
+		local m = rotated(ang)
+		if (m * SWORD_BLADE_AXIS):dot(dir) < 0.9 then m = rotated(-ang) end
+		return m:getAngles()
+	end
+
+	-- Смещение центра меча по высоте относительно точки удара, чтобы под землёй
+	-- оказалась доля SWORD_BURY его вертикального размера
+	local function buryOffset(mins, maxs, scale)
+		local m = Matrix(SWORD_FINAL_ANGLE)
+		local zmin, zmax = 1e30, -1e30
+		for i = 0, 7 do
+			local x = (i % 2 == 0) and mins[1] or maxs[1]
+			local y = (i % 4 < 2) and mins[2] or maxs[2]
+			local z = (i < 4) and mins[3] or maxs[3]
+			local w = m * Vector(x * scale[1], y * scale[2], z * scale[3])
+			zmin = math.min(zmin, w[3])
+			zmax = math.max(zmax, w[3])
+		end
+		return zmin + (zmax - zmin) * SWORD_BURY
+	end
+
+	-- Выбор модели меча: основная, а если её нет — клинок-заглушка из стандартного бокса
+	local function pickSword()
+		if game.modelExists(SWORD_MODEL) then
+			return SWORD_MODEL, Vector(SWORD_SCALE, SWORD_SCALE, SWORD_SCALE), false
+		end
+		if game.modelExists(BLADE_MODEL) then
+			return BLADE_MODEL, BLADE_SIZE, true
+		end
+		return nil
+	end
+
+	-- Границы модели в её единицах (getModelBounds их не масштабирует)
+	local function modelBounds(holo, fallback)
+		if fallback then return Vector(-0.5, -0.5, -0.5), Vector(0.5, 0.5, 0.5) end
+		local ok, mins, maxs = pcall(function() return holo:getModelBounds() end)
+		if ok and isFinite(mins) and isFinite(maxs)
+			and maxs[1] > mins[1] and maxs[2] > mins[2] and maxs[3] > mins[3] then
+			return mins, maxs
+		end
+		-- границы модели недостоверны: считаем, что начало координат находится в её центре
+		return Vector(-SWORD_DEFAULT_HALF, -SWORD_DEFAULT_HALF, -SWORD_DEFAULT_HALF),
+			Vector(SWORD_DEFAULT_HALF, SWORD_DEFAULT_HALF, SWORD_DEFAULT_HALF)
+	end
+
+	local function emitImpactSounds(pos)
+		for i = 1, #IMPACT_SOUNDS do
+			local s = IMPACT_SOUNDS[i]
+			if sound.canEmitSound() then
+				pcall(sound.emitSound, pickSound(s[1]), pos, s[2], s[3], s[4])
+			end
+		end
+	end
+
+	-- Создание и запуск одного удара
+	local function buildStrike(st, pos, normal, ply, model, scale, fallback)
+		local fallTimer, stayTimer, sinkTimer = st.timers[1], st.timers[2], st.timers[3]
+
+		-- Меч подлетает со стороны игрока
+		local eye = ply:getShootPos()
+		local side = Vector(pos[1] - eye[1], pos[2] - eye[2], 0)
+		if side:getLength() < 1 then side = Vector(1, 0, 0) end
+		side = side:getNormalized()
+
+		local height = math.rand(SPAWN_HEIGHT_MIN, SPAWN_HEIGHT_MAX)
+		local offset = math.rand(SPAWN_OFFSET_MIN, SPAWN_OFFSET_MAX)
+		local spawnPos = pos + Vector(0, 0, height) + side * offset
+
+		local holo = hologram.create(spawnPos, SWORD_FINAL_ANGLE, model, scale)
+		if not holo then error("не удалось создать голограмму меча") end
+		st.holo = holo
+		if fallback then
+			pcall(function() holo:setMaterial(GLOW_MATERIAL) end)
+			pcall(function() holo:setColor(BLADE_COLOR) end)
+			pcall(function() holo:setRenderMode(RENDERMODE.TRANSADD) end)
+		elseif SWORD_MATERIAL ~= "" then
+			pcall(function() holo:setMaterial(SWORD_MATERIAL) end)
+		end
+
+		-- Итоговая точка: меч наполовину в земле
+		local mins, maxs = modelBounds(holo, fallback)
+		local bury = buryOffset(mins, maxs, scale)
+		local finalPos = pos - Vector(0, 0, bury)
+		local startPos = spawnPos - Vector(0, 0, bury)
+
+		-- Время полёта при равноускоренном движении из покоя: s = a*t^2/2
+		local dist = startPos:getDistance(finalPos)
+		local T = math.sqrt(2 * dist / FALL_ACCEL)
+		local flyAng = flightAngle(startPos, finalPos)
+
+		holo:setPos(startPos)
+		holo:setAngles(flyAng)
+
+		-- След
+		pcall(function()
+			holo:setTrails(TRAIL_START_SIZE, TRAIL_END_SIZE, TRAIL_LENGTH, TRAIL_MATERIAL, TRAIL_COLOR)
+		end)
+
+		-- Звук полёта: привязан к мечу, тон растёт по мере приближения
+		if sound.canCreate() then
+			local ok, snd = pcall(sound.create, holo, pickSound(FALL_SOUNDS), true)
+			if ok and snd then
+				st.snd = snd
+				pcall(function() snd:setSoundLevel(FALL_SOUND_LEVEL) end)
+				pcall(function() snd:setVolume(FALL_SOUND_VOLUME) end)
+				pcall(function() snd:play() end)
+			end
+		end
+
+		local t0 = timer.curtime()
+
+		-- Приземление
+		local function land()
+			holo:setPos(finalPos)
+			holo:setAngles(SWORD_FINAL_ANGLE)
+			pcall(function() holo:removeTrails() end)
+			stopFallSound(st)
+			emitImpactSounds(pos)
+			pcall(impact, pos, normal)
+			pcall(applyDamage, pos)
+			shakeClients(pos)
+
+			-- Меч стоит, затем плавно уходит вниз и растворяется
+			timer.create(stayTimer, SWORD_STAY_TIME, 1, function()
+				if not isValid(holo) then
+					active[st.id] = nil
+					return
+				end
+				local t1 = timer.curtime()
+				timer.create(sinkTimer, SINK_UPDATE, 0, function()
+					if not isValid(holo) then
+						timer.remove(sinkTimer)
+						active[st.id] = nil
+						return
+					end
+					local k = (timer.curtime() - t1) / SINK_TIME
+					if k >= 1 then
+						timer.remove(sinkTimer)
+						removeSword(st)
+						active[st.id] = nil
+						return
+					end
+					holo:setPos(finalPos - Vector(0, 0, SINK_DEPTH * smooth(k)))
+					local a = math.floor(255 * (1 - k) + 0.5)
+					if fallback then
+						holo:setColor(Color(BLADE_COLOR[1], BLADE_COLOR[2], BLADE_COLOR[3], a))
+						pcall(function() holo:setRenderMode(RENDERMODE.TRANSADD) end)
+					else
+						holo:setColor(Color(255, 255, 255, a))
+					end
+				end)
+			end)
+		end
+
+		-- Полёт
+		timer.create(fallTimer, FALL_UPDATE, 0, function()
+			if not isValid(holo) then
+				timer.remove(fallTimer)
+				removeSword(st)
+				active[st.id] = nil
+				return
+			end
+			local t = timer.curtime() - t0
+			if t >= T then
+				timer.remove(fallTimer)
+				land()
+				return
+			end
+			local s = (t / T) ^ 2 -- равноускоренное движение из покоя
+			holo:setPos(startPos + (finalPos - startPos) * s)
+			local align = smooth((t - (T - FALL_ALIGN_TIME)) / FALL_ALIGN_TIME)
+			holo:setAngles(lerpAngle(flyAng, SWORD_FINAL_ANGLE, align))
+			if st.snd then
+				local pitch = FALL_PITCH_START + (FALL_PITCH_END - FALL_PITCH_START) * (t / T)
+				pcall(function() st.snd:setPitch(pitch) end)
+			end
+		end)
+	end
+
+	local function startStrike(pos, normal, ply, model, scale, fallback)
+		local id = nextId
+		nextId = nextId + 1
+		local st = { id = id, timers = { "sword_fall_" .. id, "sword_stay_" .. id, "sword_sink_" .. id } }
+		active[id] = st
+		local ok, err = pcall(buildStrike, st, pos, normal, ply, model, scale, fallback)
+		if not ok then
+			for i = 1, #st.timers do timer.remove(st.timers[i]) end
+			removeSword(st)
+			active[id] = nil
+			pcall(print, "SwordStrike: " .. tostring(err))
+			reject(3)
+		end
+	end
+
+	-- Запрос от клиента владельца: точку удара сервер берёт из прицела игрока
+	net.receive("sword_strike", function(len, ply)
+		if not isValid(ply) or ply:entIndex() ~= owner():entIndex() then return end
+		if timer.curtime() - lastStrike < COOLDOWN then return reject(4) end
+		if not hologram.canSpawn() then return reject(2) end
+		local model, scale, fallback = pickSword()
+		if not model then return reject(1) end
+		local tr = ply:getEyeTrace()
+		if not tr.Hit or tr.HitSky then return reject(7) end
+		local pos, normal = tr.HitPos, tr.HitNormal
+		if not isFinite(pos) or not isFinite(normal) then return reject(6) end
+		if pos:getDistance(ply:getShootPos()) > MAX_STRIKE_DISTANCE then return reject(5) end
+		lastStrike = timer.curtime()
+		if fallback and not fallbackWarned then
+			fallbackWarned = true
+			pcall(print, "SwordStrike: модель " .. SWORD_MODEL .. " не найдена на сервере — используется светящийся клинок-заглушка")
+		end
+		if normal:getLength() < 0.01 then
+			normal = Vector(0, 0, 1)
+		else
+			normal = normal:getNormalized()
+		end
+		startStrike(pos, normal, ply, model, scale, fallback)
+	end)
+
+	-- Клиентская часть владельца запустилась
+	hook.add("clientinitialized", "sword_strike", function(ply)
+		if ply:entIndex() == owner():entIndex() then
+			clientReady = true
+			if DEBUG then pcall(print, "SwordStrike: клиентская часть владельца запущена") end
+		end
+	end)
+
+	-- Если клиентская часть так и не запустилась — объясняем владельцу, что делать
+	timer.simple(CLIENT_HINT_DELAY, function()
+		if clientReady then return end
+		pcall(print, "SwordStrike: клиентская часть не запущена, NUMPAD 1 работать не будет. "
+			.. "Введите в консоли: sf_enabled_cl 1 (значение запоминается). "
+			.. "Если оно снова сбрасывается на 0 — проверьте autoexec.cfg и конфиг сервера на строку sf_enabled_cl 0")
+	end)
+
+	-- Удаление чипа: убираем все мечи, звуки, таймеры и эффекты
+	hook.add("removed", "sword_strike_cleanup", function()
+		for id, st in pairs(active) do
+			for i = 1, #st.timers do timer.remove(st.timers[i]) end
+			removeSword(st)
+		end
+		active = {}
+		timer.remove(FX_TIMER)
+		for i = 1, #fxList do
+			if isValid(fxList[i].holo) then pcall(function() fxList[i].holo:remove() end) end
+		end
+		fxList = {}
+	end)
+
+	if DEBUG then pcall(print, "SwordStrike: серверная часть запущена") end
+
+-- =============================================================================
+--  КЛИЕНТ: ввод владельца и тряска экрана
+-- =============================================================================
+
+else
+
+	local KEY_TIMER = "sword_strike_keys"
+	local lastRequest = -1e9
+
+	-- Тряска экрана: чем дальше камера, тем слабее
+	local function shake(pos)
+		local ok, hud = pcall(render.isHUDActive)
+		if not ok or not hud then return end
+		local k = 1 - math.clamp(render.getEyePos():getDistance(pos) / SHAKE_DISTANCE, 0, 1)
+		if k <= 0 then return end
+		pcall(render.screenShake, SHAKE_AMPLITUDE * k, SHAKE_FREQUENCY, SHAKE_TIME)
+	end
+
+	-- Сервер сообщил точку удара
+	net.receive("sword_strike_shake", function(len)
+		local pos = net.readVector()
+		if not isFinite(pos) then return end
+		shake(pos)
+	end)
+
+	-- Запрос на удар (только от владельца чипа)
+	local function requestStrike(source)
+		if owner():entIndex() ~= player():entIndex() then return end
+		local now = timer.curtime()
+		if now - lastRequest < COOLDOWN then
+			if DEBUG then
+				print(string.format("SwordStrike: подождите %.1f с", COOLDOWN - (now - lastRequest)))
+			end
+			return
+		end
+		lastRequest = now
+		local ok, err = pcall(function()
+			net.start("sword_strike")
+			net.send()
+		end)
+		if ok then
+			if DEBUG then print("SwordStrike: запрос отправлен (" .. source .. ")") end
+		else
+			print("SwordStrike: не удалось отправить запрос: " .. tostring(err))
+		end
+	end
+
+	-- Нажатие клавиши удара
+	hook.add("inputpressed", "sword_strike", function(button)
+		for i = 1, #STRIKE_KEYS do
+			if button == STRIKE_KEYS[i] then
+				requestStrike("хук")
+				return
+			end
+		end
+	end)
+
+	-- Запасной способ: опрос клавиши по таймеру (если хук по какой-то причине не вызывается)
+	local keyWasDown = false
+	timer.create(KEY_TIMER, KEY_POLL, 0, function()
+		local down, err
+		for i = 1, #STRIKE_KEYS do
+			local ok, d = pcall(input.isKeyDown, STRIKE_KEYS[i])
+			if not ok then
+				err = d
+				break
+			end
+			if d then
+				down = true
+				break
+			end
+		end
+		if err then
+			-- нет права "input" или библиотека ввода недоступна: хук тоже не сработает
+			timer.remove(KEY_TIMER)
+			return
+		end
+		if down and not keyWasDown then requestStrike("опрос") end
+		keyWasDown = down or false
+	end)
+
+	-- Диагностика при запуске: сразу видно, что мешает работе
+	do
+		local ok, perm = pcall(hasPermission, "input")
+		if ok and not perm then
+			print("SwordStrike: нет права 'input' — нажатия клавиш чипу недоступны. Включите его в меню Starfall (Permissions → Input) или консолью: sf_permission_cl input client 3")
+		end
+		if DEBUG then
+			print("SwordStrike: клиентская часть запущена, удар — NUMPAD 1")
+		end
+	end
+
+	-- Удаление чипа: убираем таймер опроса клавиши
+	hook.add("removed", "sword_strike_cleanup", function()
+		timer.remove(KEY_TIMER)
+	end)
+
+end
