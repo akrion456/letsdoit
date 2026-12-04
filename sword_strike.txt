@@ -533,17 +533,21 @@ if SERVER then
 	end
 
 	-- Урон: все сущности в радиусе обрабатываются по отдельности.
-	-- Если внутри транспорта сидит человек, урон получает сам транспорт, а не человек.
-	local function damageOne(ent, pos)
+	-- Если внутри транспорта сидит человек, урон получает сам транспорт, а не
+	-- человек; и чтобы гибель транспорта со взрывом не убивала людей внутри,
+	-- урон ограниченный так, чтобы машина не погибала (остаётся минимум 1 HP).
+	local function damageOne(ent, pos, amt)
+		amt = amt or DAMAGE_AMOUNT
+		if amt <= 0 then return true end
 		local ok, res = pcall(function()
 			-- обычный урон через DamageInfo (атакующий — владелец чипа)
-			local okA = pcall(function() ent:applyDamage(DAMAGE_AMOUNT, nil, nil, nil, pos) end)
+			local okA = pcall(function() ent:applyDamage(amt, nil, nil, nil, pos) end)
 			if okA then return true end
 			-- запасной путь для транспорта: отнимаем HP напрямую
 			if ent:isVehicle() then
 				local okH, hp = pcall(function() return ent:getHealth() end)
 				if okH and hp then
-					local okS = pcall(function() ent:setHealth(math.max(0, hp - DAMAGE_AMOUNT)) end)
+					local okS = pcall(function() ent:setHealth(math.max(0, hp - amt)) end)
 					if okS then return true end
 				end
 			end
@@ -551,6 +555,69 @@ if SERVER then
 		end)
 		if not ok then return false end
 		return res and true or false
+	end
+
+	-- Пули сверху вниз по машине: урон пулями разрешён всем по умолчанию.
+	-- Водитель (и пассажиры) игнорируются: пули летят сверху, поэтому первым
+	-- попаданием всегда будет корпус, но бесконтактную гарантию даёт ignoreEntity.
+	local function damageVehicleBullets(pos, ignorePly)
+		local src = pos + Vector(0, 0, 1500)
+		local dir = Vector(0, 0, -1)
+		local fired = 0
+		local function shot()
+			fired = fired + 1
+			pcall(function() game.bulletDamage(src, dir, 100, 1, nil, 2000, nil, nil, ignorePly) end)
+			if fired < 5 then timer.simple(1.05, shot) end
+		end
+		shot()
+		return true
+	end
+
+	-- Урон машине: пустому снимаем HP до 0 (может погибнуть), машине с людьми
+	-- снимаем не больше hp-1 (не добиваем мечом: взрыв гибели транспорта
+	-- убил бы водителя «сквозь транспорт»)
+	local function damageVehicle(ent, pos, ignorePly)
+		local occupied = ignorePly ~= nil
+		local hp = nil
+		pcall(function() hp = ent:getHealth() end)
+
+		-- 1) обычный урон через DamageInfo, урон ограничен так, чтобы машина не погибла с людьми
+		local amt = DAMAGE_AMOUNT
+		if hp then
+			if occupied then
+				if hp - amt < 1 then amt = math.max(0, hp - 1) end
+			elseif hp - amt < 0 then
+				amt = hp -- пустой транспорт добиваем штатно
+			end
+		else
+			if occupied then amt = 100 end -- здоровье неизвестно: пробуем осторожно
+		end
+		local ok = false
+		if amt > 0 then
+			ok = pcall(function() ent:applyDamage(amt, nil, nil, nil, pos) end)
+		else
+			ok = true -- машина уже на 1 HP, урон не нужен
+		end
+		if ok then return true end
+
+		-- 2) запасной путь: HP напрямую (при людях внутри остаётся минимум 1 HP)
+		if hp then
+			local target = hp - DAMAGE_AMOUNT
+			if occupied then
+				target = math.max(1, target)
+			else
+				target = math.max(0, target)
+			end
+			local okS = pcall(function() ent:setHealth(target) end)
+			if okS then return true end
+		end
+
+		-- 3) запасной путь: пули сверху (прав bulletDamage у всех по умолчанию)
+		if game.bulletDamage then
+			return damageVehicleBullets(pos, ignorePly)
+		end
+
+		return false
 	end
 
 	local function applyDamage(pos)
@@ -562,12 +629,27 @@ if SERVER then
 			end
 			return
 		end
+		-- первый проход: кто в каком транспорте сидит (нужно знать до урона)
+		local occupants = {} -- entIndex(транспорт) -> игрок (для надписей и ignoreEntity)
+		for _, ent in ipairs(ents) do
+			pcall(function()
+				if ent:isPlayer() and ent:inVehicle() then
+					local veh = ent:getVehicle()
+					if isValid(veh) then
+						local idx = veh:entIndex()
+						if not occupants[idx] then occupants[idx] = ent end
+					end
+				end
+			end)
+		end
 		for _, ent in ipairs(ents) do
 			pcall(function()
 				if not ent:isValid() then return end
 				if ent:isVehicle() then
-					-- транспорт получает урон, люди внутри не пострадают
-					if not damageOne(ent, pos) and DEBUG then
+					-- транспорт получает урон, люди внутри — нет; машину с людьми
+					-- мечом не добиваем (иначе взрыв гибели транспорта убьёт людей)
+					local who = occupants[ent:entIndex()]
+					if not damageVehicle(ent, pos, who) and DEBUG then
 						pcall(print, "SwordStrike: транспорт не получил урон (нет прав?)")
 					end
 				elseif ent:isPlayer() then
