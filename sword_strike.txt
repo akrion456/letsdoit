@@ -300,17 +300,17 @@ if SERVER then
 	-- 1 — нет модели меча и заглушки, 2 — лимит голограмм, 3 — ошибка создания,
 	-- 4 — кулдаун, 5 — слишком далеко, 6 — неверные данные, 7 — прицел не на поверхности
 	local FAIL_MESSAGES = {
-		[1] = "модель " .. SWORD_MODEL .. " не найдена на сервере",
-		[2] = "лимит голограмм исчерпан, попробуйте позже",
-		[3] = "не удалось создать меч",
-		[4] = "слишком частые запросы, подождите",
-		[5] = "точка слишком далеко",
-		[6] = "неверные данные запроса",
-		[7] = "прицел не наведён на поверхность",
+		[1] = "model " .. SWORD_MODEL .. " not found on the server",
+		[2] = "hologram limit exhausted, try again later",
+		[3] = "could not create the sword",
+		[4] = "too many requests, slow down",
+		[5] = "target is too far away",
+		[6] = "bad request data",
+		[7] = "aim is not on a surface",
 	}
 
 	local function reject(code)
-		pcall(print, "SwordStrike: " .. (FAIL_MESSAGES[code] or "неизвестная ошибка"))
+		pcall(print, "SwordStrike: " .. (FAIL_MESSAGES[code] or "unknown error"))
 	end
 
 	-- =====================================================================
@@ -532,45 +532,40 @@ if SERVER then
 		end
 	end
 
-	-- Урон: все сущности в радиусе обрабатываются по отдельности.
-	-- Если внутри транспорта сидит человек, урон получает сам транспорт, а не
-	-- человек; и чтобы гибель транспорта со взрывом не убивала людей внутри,
-	-- урон ограниченный так, чтобы машина не погибала (остаётся минимум 1 HP).
-	local function damageOne(ent, pos, amt)
-		amt = amt or DAMAGE_AMOUNT
-		if amt <= 0 then return true end
-		local ok, res = pcall(function()
-			-- обычный урон через DamageInfo (атакующий — владелец чипа)
-			local okA = pcall(function() ent:applyDamage(amt, nil, nil, nil, pos) end)
-			if okA then return true end
-			-- запасной путь для транспорта: отнимаем HP напрямую
-			if ent:isVehicle() then
-				local okH, hp = pcall(function() return ent:getHealth() end)
-				if okH and hp then
-					local okS = pcall(function() ent:setHealth(math.max(0, hp - amt)) end)
-					if okS then return true end
-				end
-			end
-			return false
-		end)
-		if not ok then return false end
-		return res and true or false
-	end
-
-	-- Пули сверху вниз по машине: урон пулями разрешён всем по умолчанию.
-	-- Водитель (и пассажиры) игнорируются: пули летят сверху, поэтому первым
-	-- попаданием всегда будет корпус, но бесконтактную гарантию даёт ignoreEntity.
-	local function damageVehicleBullets(pos, ignorePly)
+	-- Урон пулями: 5 выстрелов сверху вниз. Выстрел пропускается, если известное
+	-- HP цели уже не выше floorHp (чтобы не переступить границу, например, не
+	-- добить машину с людьми). Пули не требуют прав на сущности и летят в
+	-- первое, что на пути; ignoreEntity (водитель) игнорируется всегда.
+	local function damageBullets(ent, pos, ignorePly, floorHp)
+		if not game.bulletDamage then return false end
+		floorHp = floorHp or 0
 		local src = pos + Vector(0, 0, 1500)
 		local dir = Vector(0, 0, -1)
 		local fired = 0
 		local function shot()
 			fired = fired + 1
+			if ent then
+				local okH, h = pcall(function() return ent:getHealth() end)
+				if okH and h and h <= floorHp then return end
+			end
 			pcall(function() game.bulletDamage(src, dir, 100, 1, nil, 2000, nil, nil, ignorePly) end)
 			if fired < 5 then timer.simple(1.05, shot) end
 		end
 		shot()
 		return true
+	end
+
+	-- Урон одной цели: сначала обычным оружием чипа (атакующий — владелец чипа),
+	-- если право не выдано — пулями (право bulletDamage разрешено по умолчанию).
+	local function damageOne(ent, pos, label)
+		local okA, errA = pcall(function() ent:applyDamage(DAMAGE_AMOUNT, nil, nil, nil, pos) end)
+		if okA then return true end
+		if DEBUG then pcall(print, "SwordStrike: applyDamage to " .. tostring(label) .. " failed: " .. tostring(errA)) end
+		if damageBullets(nil, pos, nil, 0) then
+			if DEBUG then pcall(print, "SwordStrike: " .. label .. " damaged by bullet fallback") end
+			return true
+		end
+		return false
 	end
 
 	-- Урон машине: пустому снимаем HP до 0 (может погибнуть), машине с людьми
@@ -592,13 +587,13 @@ if SERVER then
 		else
 			if occupied then amt = 100 end -- здоровье неизвестно: пробуем осторожно
 		end
-		local ok = false
 		if amt > 0 then
-			ok = pcall(function() ent:applyDamage(amt, nil, nil, nil, pos) end)
+			local okA, errA = pcall(function() ent:applyDamage(amt, nil, nil, nil, pos) end)
+			if okA then return true end
+			if DEBUG then pcall(print, "SwordStrike: applyDamage to vehicle failed: " .. tostring(errA)) end
 		else
-			ok = true -- машина уже на 1 HP, урон не нужен
+			return true -- машина с людьми уже на 1 HP
 		end
-		if ok then return true end
 
 		-- 2) запасной путь: HP напрямую (при людях внутри остаётся минимум 1 HP)
 		if hp then
@@ -608,13 +603,15 @@ if SERVER then
 			else
 				target = math.max(0, target)
 			end
-			local okS = pcall(function() ent:setHealth(target) end)
+			local okS, errS = pcall(function() ent:setHealth(target) end)
 			if okS then return true end
+			if DEBUG then pcall(print, "SwordStrike: setHealth on vehicle failed: " .. tostring(errS)) end
 		end
 
-		-- 3) запасной путь: пули сверху (прав bulletDamage у всех по умолчанию)
-		if game.bulletDamage then
-			return damageVehicleBullets(pos, ignorePly)
+		-- 3) запасной путь: пули сверху, водитель игнорируется
+		if damageBullets(ent, pos, ignorePly, occupied and 100 or 0) then
+			if DEBUG then pcall(print, "SwordStrike: vehicle damaged by bullet fallback") end
+			return true
 		end
 
 		return false
@@ -625,7 +622,7 @@ if SERVER then
 		local ok, ents = pcall(find.inSphere, pos, DAMAGE_RADIUS)
 		if not ok then
 			if DEBUG then
-				pcall(print, "SwordStrike: не удалось найти сущности в радиусе: " .. tostring(ents))
+				pcall(print, "SwordStrike: failed to find entities in radius: " .. tostring(ents))
 			end
 			return
 		end
@@ -650,19 +647,19 @@ if SERVER then
 					-- мечом не добиваем (иначе взрыв гибели транспорта убьёт людей)
 					local who = occupants[ent:entIndex()]
 					if not damageVehicle(ent, pos, who) and DEBUG then
-						pcall(print, "SwordStrike: транспорт не получил урон (нет прав?)")
+						pcall(print, "SwordStrike: vehicle damage failed (all paths): permission denied and bullets unavailable")
 					end
 				elseif ent:isPlayer() then
 					-- человек внутри машины не получает урон сквозь транспорт;
 					-- тот урон, что ему нужен, получает его машина
 					local okIn, inVeh = pcall(function() return ent:inVehicle() end)
 					if okIn and inVeh then return end
-					if not damageOne(ent, pos) and DEBUG then
-						pcall(print, "SwordStrike: игрок не получил урон (нет прав?)")
+					if not damageOne(ent, pos, "player") and DEBUG then
+						pcall(print, "SwordStrike: player damage failed (all paths)")
 					end
 				elseif ent:isNPC() then
-					if not damageOne(ent, pos) and DEBUG then
-						pcall(print, "SwordStrike: NPC не получил урон (нет прав?)")
+					if not damageOne(ent, pos, "npc") and DEBUG then
+						pcall(print, "SwordStrike: npc damage failed (all paths)")
 					end
 				end
 			end)
@@ -780,7 +777,7 @@ if SERVER then
 		local spawnPos = pos + Vector(0, 0, height) + side * offset
 
 		local holo = hologram.create(spawnPos, SWORD_FINAL_ANGLE, model, scale)
-		if not holo then error("не удалось создать голограмму меча") end
+		if not holo then error("could not create the sword hologram") end
 		st.holo = holo
 		if fallback then
 			pcall(function() holo:setMaterial(GLOW_MATERIAL) end)
@@ -920,7 +917,7 @@ if SERVER then
 		lastStrike = timer.curtime()
 		if fallback and not fallbackWarned then
 			fallbackWarned = true
-			pcall(print, "SwordStrike: модель " .. SWORD_MODEL .. " не найдена на сервере — используется светящийся клинок-заглушка")
+			pcall(print, "SwordStrike: model " .. SWORD_MODEL .. " not found on the server - using the glowing box blade fallback")
 		end
 		if normal:getLength() < 0.01 then
 			normal = Vector(0, 0, 1)
@@ -934,16 +931,16 @@ if SERVER then
 	hook.add("clientinitialized", "sword_strike", function(ply)
 		if ply:entIndex() == owner():entIndex() then
 			clientReady = true
-			if DEBUG then pcall(print, "SwordStrike: клиентская часть владельца запущена") end
+			if DEBUG then pcall(print, "SwordStrike: owner client started") end
 		end
 	end)
 
 	-- Если клиентская часть так и не запустилась — объясняем владельцу, что делать
 	timer.simple(CLIENT_HINT_DELAY, function()
 		if clientReady then return end
-		pcall(print, "SwordStrike: клиентская часть не запущена, NUMPAD 1 работать не будет. "
-			.. "Введите в консоли: sf_enabled_cl 1 (значение запоминается). "
-			.. "Если оно снова сбрасывается на 0 — проверьте autoexec.cfg и конфиг сервера на строку sf_enabled_cl 0")
+		pcall(print, "SwordStrike: client part is not running, NUMPAD 1 will not work. "
+			.. "Type in console: sf_enabled_cl 1 (the value is saved). "
+			.. "If it resets to 0, check autoexec.cfg and the server config for sf_enabled_cl 0")
 	end)
 
 	-- Удаление чипа: убираем все мечи, звуки, таймеры и эффекты
@@ -960,7 +957,7 @@ if SERVER then
 		fxList = {}
 	end)
 
-	if DEBUG then pcall(print, "SwordStrike: серверная часть запущена") end
+	if DEBUG then pcall(print, "SwordStrike: server part started") end
 
 -- =============================================================================
 --  КЛИЕНТ: ввод владельца и тряска экрана
@@ -993,7 +990,7 @@ else
 		local now = timer.curtime()
 		if now - lastRequest < COOLDOWN then
 			if DEBUG then
-				print(string.format("SwordStrike: подождите %.1f с", COOLDOWN - (now - lastRequest)))
+				print(string.format("SwordStrike: wait %.1f s", COOLDOWN - (now - lastRequest)))
 			end
 			return
 		end
@@ -1003,9 +1000,9 @@ else
 			net.send()
 		end)
 		if ok then
-			if DEBUG then print("SwordStrike: запрос отправлен (" .. source .. ")") end
+			if DEBUG then print("SwordStrike: request sent (" .. source .. ")") end
 		else
-			print("SwordStrike: не удалось отправить запрос: " .. tostring(err))
+			print("SwordStrike: failed to send request: " .. tostring(err))
 		end
 	end
 
@@ -1013,7 +1010,7 @@ else
 	hook.add("inputpressed", "sword_strike", function(button)
 		for i = 1, #STRIKE_KEYS do
 			if button == STRIKE_KEYS[i] then
-				requestStrike("хук")
+				requestStrike("hook")
 				return
 			end
 		end
@@ -1039,7 +1036,7 @@ else
 			timer.remove(KEY_TIMER)
 			return
 		end
-		if down and not keyWasDown then requestStrike("опрос") end
+		if down and not keyWasDown then requestStrike("poll") end
 		keyWasDown = down or false
 	end)
 
@@ -1047,10 +1044,10 @@ else
 	do
 		local ok, perm = pcall(hasPermission, "input")
 		if ok and not perm then
-			print("SwordStrike: нет права 'input' — нажатия клавиш чипу недоступны. Включите его в меню Starfall (Permissions → Input) или консолью: sf_permission_cl input client 3")
+			print("SwordStrike: no 'input' permission - key presses are not available to the chip. Enable it in the Starfall permissions menu or with: sf_permission_cl input client 3")
 		end
 		if DEBUG then
-			print("SwordStrike: клиентская часть запущена, удар — NUMPAD 1")
+			print("SwordStrike: client part started, strike = NUMPAD 1")
 		end
 	end
 
